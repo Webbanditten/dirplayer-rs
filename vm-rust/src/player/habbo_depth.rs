@@ -163,7 +163,7 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
     let n = sprs.len();
     // Floor layers first, as the client has them.
     let mut floor: Vec<usize> = (0..n).filter(|&i| sprs[i].floor).collect();
-    floor.sort_by_key(|&i| (sprs[i].z, sprs[i].channel));
+    floor.sort_by_key(|&i| (sprs[i].z, sprs[i].oz, sprs[i].channel));
     let rest: Vec<usize> = (0..n).filter(|&i| !sprs[i].floor).collect();
 
     // Constraints between overlapping sprites of different objects, and each object's own layer order.
@@ -173,7 +173,11 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
         succ[from].push(to);
         indeg[to] += 1;
     };
-    let by_z = |i: usize, j: usize| (sprs[i].z, sprs[i].channel).cmp(&(sprs[j].z, sprs[j].channel));
+    // The client's order: depth, then channel. In 32 px rooms a tie goes by height first (`oz`, the depth the client
+    // gives at 64 px): there the channel depends on the rooms visited before, and it would contradict the stacks'
+    // order (Ss'S Gold Lounge: an espresso machine's huge, nearly empty 32 px picture ties with the gold bar column
+    // beside it, and the cycle that made put the column back in channel order).
+    let by_z = |i: usize, j: usize| (sprs[i].z, sprs[i].oz, sprs[i].channel).cmp(&(sprs[j].z, sprs[j].oz, sprs[j].channel));
     // Objects sharing a tile: by the depth with height (`oz`; the client's own in 64 px rooms).
     let by_stack = |i: usize, j: usize| (sprs[i].oz, sprs[i].z, sprs[i].channel).cmp(&(sprs[j].oz, sprs[j].z, sprs[j].channel));
     let base = stack_bases(objs);
@@ -225,7 +229,8 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
                 // The same depth: the client has no order between them, only the sprite channel (load order) decides.
                 // It adds 1000 per height unit, so furni stacked h high on a tile h diagonals behind get the depth of
                 // the floor furni in front of them (Keglet Hvidt: a wall cabinet at 2 on (3,3) and the chimney of the
-                // fireplace on (4,4)). The footprints decide that tie.
+                // fireplace on (4,4)). The footprints decide that tie; side by side (they can't), the height does
+                // in 32 px rooms (`by_z`), then the channel.
                 footprint_order(oa, ob).unwrap_or_else(|| by_z(i, j))
             } else if let Some(o) = floor_object_in_front(oa, ob, base[a.obj], base[b.obj]).filter(|_| !a.effect && !b.effect) {
                 // Standing on the floor in front of stacked furni: in front of it, though the client's 1000 per height
@@ -823,6 +828,49 @@ mod tests {
         st.oz = st.z + 2000;
         let o = drawn(&objs, &[f, st]);
         assert!(before(&o, 491, 479), "{o:?}");
+    }
+
+    #[test]
+    fn a_small_rooms_side_by_side_tie_goes_by_height() {
+        // Ss'S Gold Lounge (2197, 32 px): at the inner corner a bar at 1.4 on (11,2) and a bag at 0.4 on (12,1), same
+        // diagonal and the same depth (no height at 32 px), side by side. The bag goes first, by height.
+        let mut bar = furni(11, 2, 1, 1);
+        bar.h = 1.4;
+        bar.on_floor = false;
+        let mut bag = furni(12, 1, 1, 1);
+        bag.h = 0.4;
+        bag.on_floor = false;
+        let objs = [bar, bag];
+        let mut b1 = spr(200, 0, z(11, 2, -6));
+        b1.oz = b1.z + 1400;
+        let mut b2 = spr(300, 1, z(12, 1, -6));
+        b2.oz = b2.z + 400;
+        let o = drawn(&objs, &[b1, b2]);
+        assert!(before(&o, 300, 200), "{o:?}");
+    }
+
+    #[test]
+    fn a_huge_sprite_at_the_same_depth_does_not_reorder_a_small_rooms_stack() {
+        // Ss'S Gold Lounge (2197, 32 px): a gold bar column on (1,9) and an espresso machine's huge 32 px picture on
+        // (2,8), same depth. By channel the machine fell between the bars at 1.4 (channel 396) and 2.8 (161), against
+        // the column's height order: the cycle put the column in channel order. Ties go by height first.
+        let mut low = furni(1, 9, 1, 1);
+        low.h = 1.4;
+        low.on_floor = false;
+        let mut high = furni(1, 9, 1, 1);
+        high.h = 2.8;
+        high.on_floor = false;
+        let machine = furni(2, 8, 1, 1);
+        let objs = [low, high, machine];
+        let mut l = spr(396, 0, z(1, 9, -13));
+        l.oz = l.z + 1400;
+        let mut hi = spr(161, 1, z(1, 9, -13));
+        hi.oz = hi.z + 2800;
+        let mut m = spr(286, 2, z(2, 8, -13));
+        m.effect = true;
+        assert_eq!(l.z, m.z);
+        let o = drawn(&objs, &[l, hi, m]);
+        assert!(before(&o, 396, 161) && before(&o, 286, 396), "{o:?}");
     }
 
     #[test]
