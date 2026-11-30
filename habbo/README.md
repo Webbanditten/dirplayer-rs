@@ -101,7 +101,16 @@ change is listed here so a rebase onto upstream can keep or drop it on purpose.
   Skovtur, The Vault), then the 6 small and 6 big guest rooms with the most furni and 7 mazes: stacked builds draw as before. The sprites take their own depth
   values in that order, so walls, wall items and the interface keep their places, and Lingo still reads its own
   `locZ`; drawing and clicking use the new order. `?depth=0` in the harness draws by `locZ` alone. Furni casts are
-  never changed for this.
+  never changed for this. Two more rules (2026-11-30):
+  - In rooms drawn at 32 px the client leaves height out of every `locZ` (`pCorrectLocZ = 0` in the furni, Habbo and
+    pet classes), so the layers of a stack on one tile tie and the sprite channel decides. The Sprite Manager takes
+    channels from the front of its free list and puts them back at the end, so after a few rooms that order depends
+    on where you were before (Gården's Skovtur's fence stones drawn over the building stones stacked on them, Ss'S
+    Gold Lounge's money bags through its gold bars). Objects that share a tile are ordered with the depth the client
+    gives them at 64 px (1000 per height unit); between tiles the flat depth stays.
+  - Sprites of wall items and passive objects never follow a furni's sprite (the step that keeps a matte or shadow
+    next to its object): a wall layer's depth can land within 4 of a furni layer's by chance (Junglen's jungle wall
+    puts its backdrop layer 10000 back, next to a fire tower's layer, and the backdrop was drawn over the trees).
 - **No sprite tint on 32-bit bitmaps under ink 0/8/9** (WebGL2 `sprite_tints_32bit`, Canvas2D `sprite_tints` in
   `drawing.rs`). Fuse windows pass an element's `#color`/`#bgColor` to `copyPixels` (into the element's 32-bit
   buffer, which tints it) and to the sprite that shows the buffer, so tinting on the sprite too applied it twice

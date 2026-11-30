@@ -20,15 +20,19 @@
 //!   client's 1000 per height unit draws stacked furni over what stands in front of them: an object on the floor in
 //!   front of stacked furni (by footprint) is drawn in front, unless a stack stands on its tiles (then it is a helper,
 //!   like the plants under a casino's gold bars), and objects on separate tiles with the same depth go by footprint;
+//! - in rooms drawn at 32 px, objects that share a tile go by the depth the client gives them in 64 px rooms (at 32 px
+//!   it leaves height out, so a stack's layers tie and the sprite channel, which depends on the rooms visited
+//!   before, decides);
 //! - an object's own layers keep their order; floor layers (shadows, carpets: far below their object) stay first.
 //! The sorted sprites take the depth values they had, in the new order, so walls, wall items and the interface keep
-//! their places; sprites the client keeps right next to an object's sprite (matte, shadow, sign) follow it.
+//! their places; sprites the client keeps right next to an object's sprite (matte, shadow, sign) follow it, except
+//! the sprites of wall items and passive objects, whose depth can land next to a furni's by chance.
 //! Lingo still sees its own `locZ`: only the draw and click order changes. Public rooms are left alone (their masks
 //! have fixed depths).
 
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::director::lingo::datum::Datum;
@@ -82,7 +86,11 @@ pub struct Obj {
 pub struct Spr {
     pub channel: usize,
     pub obj: usize,
+    /// The sprite's own `locZ`.
     pub z: i32,
+    /// Its depth with height: its `locZ`, plus 1000 per height unit as the client adds it in 64 px rooms, when the
+    /// room is drawn at 32 px, where the client leaves height out. Orders objects that share a tile (stacks).
+    pub oz: i32,
     pub rect: IntRect,
     pub floor: bool,
     /// A light or shadow effect layer (see EFFECT_INKS).
@@ -166,6 +174,8 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
         indeg[to] += 1;
     };
     let by_z = |i: usize, j: usize| (sprs[i].z, sprs[i].channel).cmp(&(sprs[j].z, sprs[j].channel));
+    // Objects sharing a tile: by the depth with height (`oz`; the client's own in 64 px rooms).
+    let by_stack = |i: usize, j: usize| (sprs[i].oz, sprs[i].z, sprs[i].channel).cmp(&(sprs[j].oz, sprs[j].z, sprs[j].channel));
     let base = stack_bases(objs);
 
     let mut per_obj: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -201,9 +211,10 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
             }
             let (oa, ob) = (&objs[a.obj], &objs[b.obj]);
             let ord = if oa.shares_tiles(ob) {
-                // Sharing tiles: as the client ordered them. Sitting depends on it, and so do stacked builds (in
-                // small rooms the client leaves height out, and builders hide helper furni inside their stacks).
-                by_z(i, j)
+                // Sharing tiles: as the client ordered them, with height (`oz`). Sitting depends on it, and so do
+                // stacked builds (builders hide helper furni inside their stacks). In 32 px rooms the client leaves
+                // height out and a stack's layers tie on the sprite channel: there the height decides first.
+                by_stack(i, j)
             } else if oa.on_floor && ob.on_floor && (oa.h - ob.h).abs() < SAME_LEVEL && !a.effect && !b.effect {
                 match (footprint_order(oa, ob), front[a.obj], front[b.obj]) {
                     (Some(o), _, _) => o,
@@ -486,6 +497,14 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
         _ => return None,
     }
     let z_offset = num(prop(player, geometry, "pZOffset")).unwrap_or(0.0);
+    // A room drawn at 32 px: the client leaves height out of every depth (Active Object Class, Human Class and Pet
+    // Class: pCorrectLocZ = 0), so the layers of a stack on one tile tie and the sprite channel decides. The client
+    // takes channels from the front of its free list and gives them back at the end (Sprite Manager Class), so after
+    // a few rooms that order is anyone's guess: Gården's Skovtur's rough fence stones at 1 were drawn over the
+    // building stones stacked on them. Objects that share a tile are ordered with the depth the client gives them in
+    // 64 px rooms; between tiles the client's flat depth stays (with height, stones stacked 5 high on a tile would be
+    // drawn over a door five tiles in front of them).
+    let small = num(prop(player, geometry, "pXFactor")).is_some_and(|f| f == 32.0);
     let heights: Vec<Vec<f64>> = list(player, prop(player, geometry, "pHeightMap"))
         .into_iter()
         .map(|row| list(player, Some(row)).into_iter().map(|h| num(Some(h)).unwrap_or(0.0)).collect())
@@ -496,7 +515,7 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
 
     let mut objs = Vec::new();
     let mut sprs = Vec::new();
-    let mut push_sprite = |player: &DirPlayer, channel: usize, obj: usize, base: Option<f64>, sprs: &mut Vec<Spr>| {
+    let mut push_sprite = |player: &DirPlayer, channel: usize, obj: usize, base: Option<f64>, lift: i32, sprs: &mut Vec<Spr>| {
         let Some(sprite) = player.movie.score.get_sprite(channel as i16) else { return };
         if !sprite.visible || sprite.member.is_none() {
             return;
@@ -510,7 +529,7 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
         // they keep the client's order too.
         let huge = rect.right - rect.left > HUGE_SPRITE || rect.bottom - rect.top > HUGE_SPRITE;
         let effect = base.is_some() && (EFFECT_INKS.contains(&sprite.ink) || sprite.blend < EFFECT_BLEND_BELOW || huge);
-        sprs.push(Spr { channel, obj, z: sprite.loc_z, rect, floor, effect });
+        sprs.push(Spr { channel, obj, z: sprite.loc_z, oz: sprite.loc_z.saturating_add(lift), rect, floor, effect });
     };
 
     for furni in instances(player, prop(player, component, "pActiveObjList")) {
@@ -526,9 +545,10 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
         let index = objs.len();
         let on_floor = (h - floor_at(x, y)).abs() < SAME_LEVEL;
         objs.push(Obj { kind: Kind::Furni, x0: x, x1: x + w - 1, y0: y, y1: y + l - 1, h, on_floor });
+        let lift = if small && !corrected { (h * 1000.0).round() as i32 } else { 0 };
         for d in list(player, prop(player, furni, "pSprList")) {
             if let Some(ch) = sprite_ref(Some(d)) {
-                push_sprite(player, ch, index, Some(base), &mut sprs);
+                push_sprite(player, ch, index, Some(base), lift, &mut sprs);
             }
         }
     }
@@ -543,9 +563,12 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
         let index = objs.len();
         let on_floor = (h - floor_at(x, y)).abs() < SAME_LEVEL;
         objs.push(Obj { kind: Kind::User, x0: x, x1: x, y0: y, y1: y, h, on_floor });
+        let corrected = matches!(prop(player, user, "pCorrectLocZ"), Some(Datum::Int(1)));
+        let resting = num(prop(player, user, "pRestingHeight")).unwrap_or(0.0);
+        let lift = if small && !corrected { ((h + resting) * 1000.0).round() as i32 } else { 0 };
         for name in ["pSprite", "pMatteSpr", "pShadowSpr"] {
             if let Some(ch) = sprite_ref(prop(player, user, name)) {
-                push_sprite(player, ch, index, None, &mut sprs);
+                push_sprite(player, ch, index, None, lift, &mut sprs);
             }
         }
     }
@@ -555,18 +578,41 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
     Some((objs, sprs))
 }
 
+/// The sprites of the room's wall items (`pItemObjList`) and passive objects (`pPassiveObjList`): they keep their
+/// `locZ` and never follow a furni's sprite. A wall item's layer can land right next to a floor furni's: the client
+/// gives it the depth of the tile in front of its wall plus its zshift, and Junglen's jungle wall (`lt_jngl_wall`)
+/// puts its layer a (a flat backdrop its trees cover) 10000 back, on the diagonal of a fire tower's layer (4 apart).
+/// Following the tower, that backdrop was drawn over the trees.
+fn fixed_channels(player: &DirPlayer) -> HashSet<usize> {
+    let mut fixed = HashSet::new();
+    let Some((component_id, _)) = find_instances(player) else { return fixed };
+    let Some(entry) = player.allocator.script_instances.get(component_id as usize) else { return fixed };
+    let component = &entry.script_instance;
+    for name in ["pItemObjList", "pPassiveObjList"] {
+        for item in instances(player, prop(player, component, name)) {
+            for d in list(player, prop(player, item, "pSprList")) {
+                if let Some(ch) = sprite_ref(Some(d)) {
+                    fixed.insert(ch);
+                }
+            }
+        }
+    }
+    fixed
+}
+
 /// Sort keys for the room's sprites (and the sprites right next to them), or None to draw by `locZ` alone.
 fn compute(player: &DirPlayer) -> Option<HashMap<usize, i64>> {
     let (objs, sprs) = collect(player)?;
     let keys = order(&objs, &sprs);
     let mut map: HashMap<usize, i64> = keys.iter().copied().collect();
+    let fixed = fixed_channels(player);
     // Sprites the client keeps next to an object's sprite follow it.
     let mut by_z: Vec<(i32, i64)> = sprs.iter().map(|s| (s.z, map[&s.channel])).collect();
     by_z.sort();
     let (lo, hi) = (by_z.first()?.0 - ATTACH_RANGE, by_z.last()?.0 + ATTACH_RANGE);
     for channel in player.movie.score.channels.iter() {
         let n = channel.number;
-        if n == 0 || map.contains_key(&n) || !channel.sprite.visible || channel.sprite.member.is_none() {
+        if n == 0 || map.contains_key(&n) || fixed.contains(&n) || !channel.sprite.visible || channel.sprite.member.is_none() {
             continue;
         }
         let z = channel.sprite.loc_z;
@@ -615,7 +661,7 @@ mod tests {
         Obj { kind: Kind::User, x0: x, x1: x, y0: y, y1: y, h: 0.0, on_floor: true }
     }
     fn spr(channel: usize, obj: usize, z: i32) -> Spr {
-        Spr { channel, obj, z, rect: IntRect { left: 0, top: 0, right: 100, bottom: 100 }, floor: false, effect: false }
+        Spr { channel, obj, z, oz: z, rect: IntRect { left: 0, top: 0, right: 100, bottom: 100 }, floor: false, effect: false }
     }
     /// Channels in draw order.
     fn drawn(objs: &[Obj], sprs: &[Spr]) -> Vec<usize> {
@@ -705,12 +751,12 @@ mod tests {
 
     #[test]
     fn stacks_on_shared_tiles_keep_the_clients_order() {
-        // Ss'S Gold Lounge (small room, no height in the depth): a money bag at 3.2 hidden in a column of gold bars on
-        // the same tile, same depth; the bar's later channel draws over it, and so it stays.
+        // Two furni on one tile at the same depth, height included (a helper hidden at the height of the furni it
+        // hides in): the client's channel order stays.
         let mut bag = furni(11, 6, 1, 1);
         bag.h = 3.2;
         let mut bar = furni(11, 6, 1, 1);
-        bar.h = 2.8;
+        bar.h = 3.2;
         let objs = [bag, bar];
         let sprs = [spr(140, 0, z(11, 6, -6)), spr(845, 1, z(11, 6, -6))];
         let o = drawn(&objs, &sprs);
@@ -757,6 +803,26 @@ mod tests {
         assert_eq!(sprs[0].z, sprs[3].z);
         let o = drawn(&objs, &sprs);
         assert!(before(&o, 768, 465) && before(&o, 768, 466) && before(&o, 465, 466), "{o:?}");
+    }
+
+    #[test]
+    fn a_small_rooms_stack_goes_by_height() {
+        // Gården's Skovtur (1385, 32 px): on (17,7) a fence stone at 1 and a building stone at 2 have the same depth
+        // (no height at 32 px); the fence stone's later channel drew it over the stone above it. By height it goes
+        // first, as the client draws it at 64 px.
+        let mut fence = furni(17, 7, 2, 1);
+        fence.h = 1.0;
+        fence.on_floor = false;
+        let mut stone = furni(17, 7, 2, 1);
+        stone.h = 2.0;
+        stone.on_floor = false;
+        let objs = [fence, stone];
+        let mut f = spr(491, 0, z(17, 7, -20));
+        f.oz = f.z + 1000;
+        let mut st = spr(479, 1, z(17, 7, -20));
+        st.oz = st.z + 2000;
+        let o = drawn(&objs, &[f, st]);
+        assert!(before(&o, 491, 479), "{o:?}");
     }
 
     #[test]
@@ -920,7 +986,7 @@ mod bench {
             let (sx, sy) = ((x - y) * 16 + 400, (x + y) * 8 + 40);
             for k in 0..if user { 3 } else { 4 } {
                 let z = 1000 * (x + y + 1) + rnd(80) - 40 + k;
-                sprs.push(Spr { channel: sprs.len() + 1, obj: i, z, rect: IntRect { left: sx - 10, top: sy - 40, right: sx + 30, bottom: sy + 8 }, floor: false, effect: false });
+                sprs.push(Spr { channel: sprs.len() + 1, obj: i, z, oz: z, rect: IntRect { left: sx - 10, top: sy - 40, right: sx + 30, bottom: sy + 8 }, floor: false, effect: false });
             }
         }
         let t = std::time::Instant::now();
