@@ -179,6 +179,12 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
                     (None, Some(fa), Some(fb)) => fa.cmp(&fb),
                     _ => by_z(i, j),
                 }
+            } else if a.z == b.z && !a.effect && !b.effect {
+                // The same depth: the client has no order between them, only the sprite channel (load order) decides.
+                // It adds 1000 per height unit, so furni stacked h high on a tile h diagonals behind get the depth of
+                // the floor furni in front of them (Keglet Hvidt: a wall cabinet at 2 on (3,3) and the chimney of the
+                // fireplace on (4,4)). The footprints decide that tie.
+                footprint_order(oa, ob).unwrap_or_else(|| by_z(i, j))
             } else {
                 // Stacked furni, different heights and light/shadow effects: the client's depth decides, so stacked
                 // builds look as they were built (builders hide helper furni in them against the client's order).
@@ -698,6 +704,35 @@ mod tests {
         let sprs = [spr(1, 0, z(9, 1, 2600 - 6)), spr(2, 1, z(9, 2, 1500 - 4)), spr(3, 1, z(9, 2, 1500 - 6))];
         let o = drawn(&objs, &sprs);
         assert!(before(&o, 2, 1) && before(&o, 3, 1), "{o:?}");
+    }
+
+    #[test]
+    fn a_stacked_cabinet_at_the_same_depth_goes_behind() {
+        // Keglet Hvidt (1300): bar_basic at height 2 on a bar desk at (3,3), fireplace_polyfon (1x2 along y) at (4,4).
+        // The client gives the cabinet 1000 * 7 + 2000, the fireplace's layer a (the chimney's right half) 1000 * 9:
+        // the same depth, and the cabinet's later channel covered half the chimney.
+        let fireplace = furni(4, 4, 1, 2);
+        let mut cabinet = furni(3, 3, 1, 1);
+        cabinet.h = 2.0;
+        cabinet.on_floor = false;
+        let objs = [fireplace, cabinet];
+        let sprs = [spr(465, 0, z(4, 4, 14)), spr(466, 0, z(4, 4, 1015)), spr(467, 0, z(4, 4, 1017)), spr(768, 1, z(3, 3, 2014))];
+        assert_eq!(sprs[0].z, sprs[3].z);
+        let o = drawn(&objs, &sprs);
+        assert!(before(&o, 768, 465) && before(&o, 768, 466) && before(&o, 465, 466), "{o:?}");
+    }
+
+    #[test]
+    fn same_depth_side_by_side_keeps_the_channels() {
+        // Stacked, the same depth, and side by side (the footprints can't tell): the channel order stays.
+        let a = furni(5, 3, 1, 1);
+        let mut b = furni(3, 5, 1, 1);
+        b.h = 1.0;
+        b.on_floor = false;
+        let objs = [a, b];
+        let sprs = [spr(900, 0, z(5, 3, 0)), spr(100, 1, z(3, 5, 0))];
+        let o = drawn(&objs, &sprs);
+        assert!(before(&o, 100, 900), "{o:?}");
     }
 
     #[test]
