@@ -16,7 +16,10 @@
 //!   and so do stacks (builders hide helper furni inside them);
 //! - stacked furni (not standing on the room floor), objects at different heights, and light and shadow effects
 //!   (additive and subtractive inks, nearly transparent layers) against other objects, as the client ordered them:
-//!   builders tune stacks against the client's order (helper furni hidden inside them);
+//!   builders tune stacks against the client's order (helper furni hidden inside them). Two exceptions, where the
+//!   client's 1000 per height unit draws stacked furni over what stands in front of them: an object on the floor in
+//!   front of stacked furni (by footprint) is drawn in front, unless a stack stands on its tiles (then it is a helper,
+//!   like the plants under a casino's gold bars), and objects on separate tiles with the same depth go by footprint;
 //! - an object's own layers keep their order; floor layers (shadows, carpets: far below their object) stay first.
 //! The sorted sprites take the depth values they had, in the new order, so walls, wall items and the interface keep
 //! their places; sprites the client keeps right next to an object's sprite (matte, shadow, sign) follow it.
@@ -116,6 +119,33 @@ pub fn footprint_order(a: &Obj, b: &Obj) -> Option<Ordering> {
     None
 }
 
+/// When one object stands on the room floor with nothing stacked on its tiles and the other is stacked, and the
+/// footprints put the one on the floor in front: the order (Less = `a` first). None otherwise. A floor object a stack is
+/// built on (`base`) keeps the client's order: builders hide such helpers (plants under gold bars) in their stacks.
+fn floor_object_in_front(a: &Obj, b: &Obj, a_base: bool, b_base: bool) -> Option<Ordering> {
+    if a.on_floor == b.on_floor || (a.on_floor && a_base) || (b.on_floor && b_base) {
+        return None;
+    }
+    let ord = footprint_order(a, b)?;
+    let floor_in_front = if a.on_floor { ord == Ordering::Greater } else { ord == Ordering::Less };
+    floor_in_front.then_some(ord)
+}
+
+/// For each object: whether stacked furni (not on the floor) stands on one of its tiles.
+fn stack_bases(objs: &[Obj]) -> Vec<bool> {
+    let mut stacked: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    for o in objs.iter().filter(|o| !o.on_floor && o.kind == Kind::Furni) {
+        for x in o.x0..=o.x1.min(o.x0 + 16) {
+            for y in o.y0..=o.y1.min(o.y0 + 16) {
+                stacked.insert((x, y));
+            }
+        }
+    }
+    objs.iter()
+        .map(|o| o.on_floor && (o.x0..=o.x1.min(o.x0 + 16)).any(|x| (o.y0..=o.y1.min(o.y0 + 16)).any(|y| stacked.contains(&(x, y)))))
+        .collect()
+}
+
 fn overlaps(a: &IntRect, b: &IntRect) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
@@ -136,6 +166,7 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
         indeg[to] += 1;
     };
     let by_z = |i: usize, j: usize| (sprs[i].z, sprs[i].channel).cmp(&(sprs[j].z, sprs[j].channel));
+    let base = stack_bases(objs);
 
     let mut per_obj: HashMap<usize, Vec<usize>> = HashMap::new();
     for &i in &rest {
@@ -185,6 +216,12 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
                 // the floor furni in front of them (Keglet Hvidt: a wall cabinet at 2 on (3,3) and the chimney of the
                 // fireplace on (4,4)). The footprints decide that tie.
                 footprint_order(oa, ob).unwrap_or_else(|| by_z(i, j))
+            } else if let Some(o) = floor_object_in_front(oa, ob, base[a.obj], base[b.obj]).filter(|_| !a.effect && !b.effect) {
+                // Standing on the floor in front of stacked furni: in front of it, though the client's 1000 per height
+                // unit puts the stack over it (Hytten: stone walls stacked at 1 and 2 on (6,6) over the coffee machine
+                // on (6,7)). The other way round (stacked furni in front), and floor furni a stack stands on, stay the
+                // client's: helpers hidden in stacks.
+                o
             } else {
                 // Stacked furni, different heights and light/shadow effects: the client's depth decides, so stacked
                 // builds look as they were built (builders hide helper furni in them against the client's order).
@@ -720,6 +757,71 @@ mod tests {
         assert_eq!(sprs[0].z, sprs[3].z);
         let o = drawn(&objs, &sprs);
         assert!(before(&o, 768, 465) && before(&o, 768, 466) && before(&o, 465, 466), "{o:?}");
+    }
+
+    #[test]
+    fn floor_furni_in_front_of_a_stack_is_drawn_in_front() {
+        // Hytten (2400): mocchamaster on the floor at (6,7); country_fnc2 (2x1 along x) stacked at 0, 1 and 2 on (6,6),
+        // and a xmas11_elewood block at 2 on (5,7), both behind it. The client adds 1000 per height unit, so the upper
+        // stones and the block were drawn over the machine.
+        let machine = furni(6, 7, 1, 1);
+        let wall = |h: f64| {
+            let mut o = furni(6, 6, 2, 1);
+            o.h = h;
+            o.on_floor = h == 0.0;
+            o
+        };
+        let mut block = furni(5, 7, 1, 1);
+        block.h = 2.0;
+        block.on_floor = false;
+        let objs = [machine, wall(0.0), wall(1.0), wall(2.0), block];
+        let sprs = [
+            spr(415, 0, z(6, 7, -6)),
+            spr(389, 1, z(6, 6, -6)),
+            spr(390, 1, z(6, 6, 895)),
+            spr(387, 2, z(6, 6, 994)),
+            spr(388, 2, z(6, 6, 1895)),
+            spr(385, 3, z(6, 6, 1994)),
+            spr(386, 3, z(6, 6, 2895)),
+            spr(500, 4, z(5, 7, 1994)),
+        ];
+        let o = drawn(&objs, &sprs);
+        for behind in [389, 390, 387, 388, 385, 386, 500] {
+            assert!(before(&o, behind, 415), "{o:?}");
+        }
+        // The stack itself keeps its order.
+        assert!(before(&o, 389, 387) && before(&o, 387, 385) && before(&o, 388, 386), "{o:?}");
+    }
+
+    #[test]
+    fn floor_furni_a_stack_stands_on_keeps_the_clients_order() {
+        // » Casino Tripple 6ix Dices » (1231): yuccas on the floor at (8,8), carrying a stack (pineapple, gold bar), in
+        // front of a gold bar stacked at 2 on (8,7). The builder hid the yuccas' leaves under the gold: that stays.
+        let yucca = furni(8, 8, 1, 1);
+        let mut on_yucca = furni(8, 8, 1, 1);
+        on_yucca.h = 0.6;
+        on_yucca.on_floor = false;
+        let mut bar = furni(8, 7, 1, 1);
+        bar.h = 2.0;
+        bar.on_floor = false;
+        let objs = [yucca, on_yucca, bar];
+        let sprs = [spr(66, 0, z(8, 8, -6)), spr(858, 1, z(8, 8, 594)), spr(831, 2, z(8, 7, 1994))];
+        let o = drawn(&objs, &sprs);
+        assert!(before(&o, 66, 831), "{o:?}");
+    }
+
+    #[test]
+    fn a_stacked_helper_in_front_of_floor_furni_stays_hidden() {
+        // A plant stacked at 3 on (9,5), drawn by the client behind the bars on the floor at (9,4) (its depth is lower):
+        // stacked furni in front of floor furni keep the client's order.
+        let bars = furni(9, 4, 1, 1);
+        let mut plant = furni(9, 5, 1, 1);
+        plant.h = 3.0;
+        plant.on_floor = false;
+        let objs = [bars, plant];
+        let sprs = [spr(2, 0, z(9, 4, -6)), spr(1, 1, z(9, 5, -1100))];
+        let o = drawn(&objs, &sprs);
+        assert!(before(&o, 1, 2), "{o:?}");
     }
 
     #[test]
