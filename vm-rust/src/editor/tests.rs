@@ -238,3 +238,18 @@ fn snapshots_are_independent() {
         assert_ne!(a.save(), b.save(), "{:?}", path);
     }
 }
+
+/// The key table is written sorted by owner, as Director does: Shockwave finds no picture, text or palette for a member
+/// whose entry is out of order. DirPlayer finds it anyway, so only this test and the real client notice.
+#[test]
+fn corpus_key_table_is_sorted() {
+    for path in corpus() {
+        let Ok(mut doc) = CastDoc::open(&std::fs::read(&path).unwrap()) else { continue };
+        for m in doc.summaries().iter().take(4) {
+            doc.duplicate(m.slot, &format!("sorted_test_{}", m.slot)).unwrap();
+        }
+        let bytes = doc.save();
+        let again = CastDoc::open(&bytes).unwrap();
+        assert!(again.keys.windows(2).all(|k| k[0].cast <= k[1].cast), "{}", path.display());
+    }
+}

@@ -421,6 +421,8 @@ impl CastDoc {
             }
             keys.push(KeyEntry { section, cast: e.u32(kd, at + 4), tag: e.tag(kd, at + 8) });
         }
+        // Out of order (casts this editor wrote before 2026-12-29): written sorted at the next save.
+        let dirty_index = keys.windows(2).any(|k| k[0].cast > k[1].cast);
         let dir_version = human_version(file.meta.director_version as u16);
         Ok(CastDoc {
             file,
@@ -430,7 +432,7 @@ impl CastDoc {
             key_sizes,
             keys,
             slots,
-            dirty_index: false,
+            dirty_index,
             bitmaps: RefCell::new(HashMap::new()),
         })
     }
@@ -794,6 +796,9 @@ impl CastDoc {
         e.put_u16(&mut kd, self.key_sizes.1);
         e.put_u32(&mut kd, self.keys.len() as u32);
         e.put_u32(&mut kd, self.keys.len() as u32);
+        // Sorted by owner, as Director writes it: Shockwave searches the table that way and finds no picture, text or
+        // palette for a member whose entry is out of order (DirPlayer reads both).
+        self.keys.sort_by_key(|k| k.cast);
         for k in &self.keys {
             e.put_u32(&mut kd, k.section);
             e.put_u32(&mut kd, k.cast);
