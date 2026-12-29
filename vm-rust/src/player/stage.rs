@@ -76,16 +76,24 @@ fn stretch_align(player: &DirPlayer) -> (f64, f64) {
 
 /// The movie, `draw_width` x `draw_height`, placed in a stage of another size.
 /// On whole pixels, and never past the left or top edge: a stage smaller than
-/// the movie shows its top left part.
+/// the movie shows its top left part. `offset` (in stage pixels) moves the movie
+/// the other way, so that another point of it is in the middle, as far as the
+/// whole movie stays in the stage: Habbo's room pictures aren't all in the
+/// middle of the movie, and some go on to the right of it.
 fn align_in_stage(
     draw_width: f64,
     draw_height: f64,
     stage_width: u32,
     stage_height: u32,
     align: (f64, f64),
+    offset: (f64, f64),
 ) -> StageLayout {
-    let left = ((stage_width as f64 - draw_width).max(0.0) * align.0).floor();
-    let top = ((stage_height as f64 - draw_height).max(0.0) * align.1).floor();
+    let place = |space: f64, share: f64, offset: f64| {
+        let space = space.max(0.0);
+        (space * share - offset).clamp(0.0, space).floor()
+    };
+    let left = place(stage_width as f64 - draw_width, align.0, offset.0);
+    let top = place(stage_height as f64 - draw_height, align.1, offset.1);
     // A movie placed in the page keeps its own coordinates, so its scripts are told its own size too:
     // they make pictures "as large as the stage", keep things inside it and cut photos out of
     // `(the stage).image`. `(the stage).pageRect` is how far the page goes.
@@ -168,6 +176,10 @@ pub fn stage_layout(player: &DirPlayer) -> StageLayout {
             player.stage_size.0.max(1),
             player.stage_size.1.max(1),
             stretch_align(player),
+            (
+                player.stage_page_offset.0 * width / player.movie.rect.width().max(1) as f64,
+                player.stage_page_offset.1 * height / player.movie.rect.height().max(1) as f64,
+            ),
         );
     }
     if let Some(r) = player.stage_draw_rect {
@@ -393,6 +405,10 @@ pub fn get_stage_prop(player: &mut DirPlayer, prop: Symbol) -> Result<Datum, Scr
         _ if prop.as_str().eq_ignore_ascii_case("pageRect") => {
             Ok(Datum::Rect(page_rect(&stage_layout(player), stage_scale(player)), 0))
         }
+        _ if prop.as_str().eq_ignore_ascii_case("pageOffset") => {
+            let (x, y) = player.stage_page_offset;
+            Ok(Datum::Point([x, y], 0))
+        }
         _ => return Err(ScriptError::new(format!("Invalid stage property {}", prop))),
     }
 }
@@ -450,6 +466,13 @@ pub fn set_stage_prop(
             }
         }
         Some(BuiltInSymbol::SourceRect) => Ok(()),
+        _ if prop.as_str().eq_ignore_ascii_case("pageOffset") => match player.get_datum(value) {
+            Datum::Point([x, y], _) => {
+                player.stage_page_offset = (*x, *y);
+                Ok(())
+            }
+            _ => Err(ScriptError::new("Point expected for stage pageOffset".to_string())),
+        },
         _ => {
             return Err(ScriptError::new(format!(
                 "Cannot set stage property {}",
@@ -501,7 +524,7 @@ mod tests {
 
     #[test]
     fn stage_alignment_centers_the_movie_on_whole_pixels() {
-        let layout = align_in_stage(720.0, 540.0, 1281, 721, (0.5, 0.5));
+        let layout = align_in_stage(720.0, 540.0, 1281, 721, (0.5, 0.5), (0.0, 0.0));
         assert_eq!((layout.canvas_width, layout.canvas_height), (1281, 721));
         assert_eq!(layout.stage_rect, [0.0, 0.0, 720.0, 540.0]);
         assert_eq!(layout.draw_rect, [280.0, 90.0, 1000.0, 630.0]);
@@ -510,14 +533,26 @@ mod tests {
 
     #[test]
     fn page_rect_is_in_movie_coordinates_also_at_twice_the_size() {
-        let layout = align_in_stage(1440.0, 1080.0, 1920, 1200, (0.5, 0.5));
+        let layout = align_in_stage(1440.0, 1080.0, 1920, 1200, (0.5, 0.5), (0.0, 0.0));
         assert_eq!(layout.stage_rect, [0.0, 0.0, 1440.0, 1080.0]);
         assert_eq!(page_rect(&layout, (2.0, 2.0)), [-120.0, -30.0, 840.0, 570.0]);
     }
 
     #[test]
     fn stage_alignment_defaults_to_the_corner_and_never_cuts_the_left_side() {
-        assert_eq!(align_in_stage(720.0, 540.0, 1280, 720, (0.0, 0.0)).draw_rect, [0.0, 0.0, 720.0, 540.0]);
-        assert_eq!(align_in_stage(720.0, 540.0, 600, 400, (0.5, 0.5)).draw_rect, [0.0, 0.0, 720.0, 540.0]);
+        assert_eq!(align_in_stage(720.0, 540.0, 1280, 720, (0.0, 0.0), (0.0, 0.0)).draw_rect, [0.0, 0.0, 720.0, 540.0]);
+        assert_eq!(align_in_stage(720.0, 540.0, 600, 400, (0.5, 0.5), (0.0, 0.0)).draw_rect, [0.0, 0.0, 720.0, 540.0]);
+    }
+
+    #[test]
+    fn page_offset_puts_another_point_in_the_middle_but_keeps_the_movie_in_the_stage() {
+        let left = |width: u32, offset: f64| align_in_stage(720.0, 540.0, width, 700, (0.5, 0.5), (offset, 0.0)).draw_rect[0];
+        // a picture from 0 to 960: its middle is 120 to the right of the movie's
+        assert_eq!(left(1200, 120.0), 120.0);
+        assert_eq!(left(1000, 120.0), 20.0);
+        assert_eq!(left(800, 120.0), 0.0);
+        assert_eq!(left(1200, -40.0), 280.0);
+        assert_eq!(left(750, -40.0), 30.0);
+        assert_eq!(left(700, 120.0), 0.0);
     }
 }

@@ -80,7 +80,9 @@ the window is at negative and larger ones (a sprite counts as hidden off-screen 
 negative coordinates). `(the stage).rect`, `the stageRight` ... and `(the stage).image` stay the movie's own area: the
 client's scripts make pictures as large as the stage (with the window's size a guest room at 2560 x 1300 loaded at 23
 frames a second) and cut photos out of its image. The window is `(the stage).pageRect`, in the movie's coordinates, a
-property of DirPlayer's own. The page's sizes have a lower limit, `max(720px, 100vw)`, so a small window scrolls. The
+property of DirPlayer's own. `(the stage).pageOffset = point(x, y)`, also DirPlayer's own, puts another point of the movie in
+the middle of the window (movie pixels from the movie's middle; the movie's own area always stays inside the window): the
+client centres every room by what is seen of it. The page's sizes have a lower limit, `max(720px, 100vw)`, so a small window scrolls. The
 harness also sends `sw9='client.fluid=1'`, which makes the client's "Fluid Client Class" (in our `hh_room_pubfurni`) keep the
 bars, the info stand and the hand at the window's edges. Works with `?large=1` on a screen of 1440 x 1080 or more. The
 Canvas2D fallback knows neither the offset nor the edge, so a page should keep the fixed size without WebGL 2.

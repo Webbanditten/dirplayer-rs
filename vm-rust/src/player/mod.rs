@@ -288,6 +288,9 @@ pub struct DirPlayer {
     pub title: String,
     pub bg_color: ColorRef,
     pub stage_draw_rect: Option<[f64; 4]>,
+    /// `(the stage).pageOffset`: the point of the movie, counted from its middle, that a page-sized
+    /// stage puts in the middle of the page (see `stage::align_in_stage`).
+    pub stage_page_offset: (f64, f64),
     /// Persistent script-owned stage framebuffer for "imaging Lingo" movies
     /// that draw directly into `(the stage).image` (e.g. spectral-wizard).
     /// Created lazily on first `(the stage).image` access and returned as the
@@ -770,6 +773,7 @@ impl DirPlayer {
             title: "".to_string(),
             bg_color: ColorRef::Rgb(0, 0, 0),
             stage_draw_rect: None,
+            stage_page_offset: (0.0, 0.0),
             stage_image: None,
             stage_image_dirty: false,
             center_stage: true,
