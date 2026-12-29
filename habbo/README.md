@@ -61,6 +61,8 @@ headless Chromium, for the CMS's featured rooms. See [photographer/README.md](ph
   Test it with `DROP_VARS=cast.entry.27 SET_VARS=<file with that room.cast.private line>`.
 - VM fixes so far:
   - `the displayTemplate` (Director 11 movie property) was missing, and the client reads it at start-up.
+  - `image.paletteRef` gives the palette member (it gave a bare palette reference without `media`): Star Lounge copies
+    `tImage.paletteRef.media` when the room opens, so the room stayed black.
   - Assigning `ancestor` on an instance whose script doesn't declare `property ancestor` now delegates down
     the existing chain instead of replacing it. Without that the gamesystem modules lose their ID, the
     SnowStorm turn manager never gets `update` calls, and nobody can walk.
@@ -69,11 +71,34 @@ headless Chromium, for the CMS's featured rooms. See [photographer/README.md](ph
     the server timed it out. `breakConnection` now really closes the socket as well.
 - The polyfill is about 15 MB (6.9 MB gzipped) because the WASM is embedded.
 
+## The client in the whole window (`?fluid=1`)
+
+`swStretchStyle="stage"` makes the stage as large as the embed (in window units; `100%` gives height 0), and
+`swStretchHAlign` / `swStretchVAlign` = `center` place the movie in its middle (`player/stage.rs`; without them it stays in
+the top left corner, as before). The movie keeps its coordinates: 0..720 x 0..540 is where it always was, and the rest of
+the window is at negative and larger ones (a sprite counts as hidden off-screen left of or above the *window*, not at
+negative coordinates). `(the stage).rect`, `the stageRight` ... and `(the stage).image` stay the movie's own area: the
+client's scripts make pictures as large as the stage (with the window's size a guest room at 2560 x 1300 loaded at 23
+frames a second) and cut photos out of its image. The window is `(the stage).pageRect`, in the movie's coordinates, a
+property of DirPlayer's own. The page's sizes have a lower limit, `max(720px, 100vw)`, so a small window scrolls. The
+harness also sends `sw9='client.fluid=1'`, which makes the client's "Fluid Client Class" (in our `hh_room_pubfurni`) keep the
+bars, the info stand and the hand at the window's edges. Works with `?large=1` on a screen of 1440 x 1080 or more. The
+Canvas2D fallback knows neither the offset nor the edge, so a page should keep the fixed size without WebGL 2.
+
 ## Habbo-specific deviations from upstream
 
 This fork runs Habbo Danmark only. Where Habbo and another movie need opposite behaviour, Habbo wins, and the
 change is listed here so a rebase onto upstream can keep or drop it on purpose.
 
+- **A soft edge around Habbo's fixed-size pictures** (`vm-rust/src/rendering_gpu/webgl2/soft_edge.rs`, WebGL 2 only; needs
+  `swStretchStyle="stage"` and a sprite whose member is named `fluid_edge`, so no other movie gets it). In the client that
+  fills the browser window the hotel view and the public rooms are pictures with straight sides in a larger black stage. The
+  marker sprite isn't drawn: its rectangle is the picture, its blend the edge's width in movie pixels (8), and its depth
+  the border between the picture (drawn before it) and the windows (after). Outside the rectangle the pass draws black and
+  the border pixels carried outward (each shifted along the border by chance, more the further out, the same in every
+  frame, so there are no streaks), thinning out in a 4x4 ordered dither; only colours of the picture, nothing blended,
+  renewed every frame. A black outline
+  that runs along the border is skipped for the colour behind it.
 - **A room furni's sprite is under the mouse only where its picture shows something**
   (`vm-rust/src/player/habbo_hit.rs`; on unless the external param `habbo_room_hit=0` is given). Director goes by a
   sprite's rectangle (only Matte ink by the picture). Habbo's `validateEvent` mends that for a click on a white pixel of

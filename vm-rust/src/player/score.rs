@@ -5491,10 +5491,14 @@ pub fn concrete_sprite_hit_test(player: &DirPlayer, sprite: &Sprite, x: i32, y: 
     }
     let rect = get_concrete_sprite_rect(player, sprite);
 
-    // Don't test collision for sprites positioned far off-screen
-    // If the entire rect is in negative space, it's intentionally hidden
+    // Don't test collision for sprites positioned far off-screen: entirely left of or above the
+    // stage, they're hidden on purpose. The stage starts at 0,0 unless the page made it bigger than
+    // the movie (swStretchStyle=stage, centred): then it starts at negative movie coordinates.
     if rect.right < 0 || rect.bottom < 0 {
-        return false;
+        let (left, top) = crate::player::stage::canvas_to_movie_coords(player, 0.0, 0.0);
+        if (rect.right as f64) < left || (rect.bottom as f64) < top {
+            return false;
+        }
     }
 
     // Check for rotation or skew that requires coordinate transformation
@@ -5809,7 +5813,11 @@ pub fn get_concrete_sprite_render_rect(player: &DirPlayer, sprite: &Sprite) -> I
     let rect = get_concrete_sprite_rect(player, sprite);
     let layout = crate::player::stage::stage_layout(player);
     let (sx, sy) = crate::player::stage::stage_scale(player);
-    if (sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6 {
+    if (sx - 1.0).abs() < 1e-6
+        && (sy - 1.0).abs() < 1e-6
+        && layout.draw_rect[0] == 0.0
+        && layout.draw_rect[1] == 0.0
+    {
         return rect;
     }
     IntRect::from(

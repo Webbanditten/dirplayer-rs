@@ -12,6 +12,7 @@ pub mod mesh3d;
 pub mod scene3d;
 pub mod xtra_scene;
 mod shaders;
+mod soft_edge;
 mod texture_cache;
 
 use log::{debug, warn};
@@ -144,6 +145,8 @@ pub struct WebGL2Renderer {
     /// across players) and palette-version tracking are not corrupted or
     /// thrashed. Keyed by nested player id.
     nested_caches: HashMap<usize, (TextureCache, RenderedTextCache, u32)>,
+    /// The soft edge around Habbo's fixed-size pictures; made when a movie first asks for it.
+    soft_edge: Option<soft_edge::SoftEdge>,
 }
 
 impl WebGL2Renderer {
@@ -231,6 +234,7 @@ impl WebGL2Renderer {
             nested_fbo_texture: None,
             nested_fbo_size: (0, 0),
             nested_caches: HashMap::new(),
+            soft_edge: None,
         })
     }
 
@@ -564,7 +568,7 @@ impl WebGL2Renderer {
             return;
         }
 
-        let (width, height) = self.size;
+        let (left, top, width, height) = crate::player::stage::stage_image_area(player);
         let effective_ink = self.shader_manager.use_program(&self.context, InkMode::Copy);
         let program = match self.shader_manager.get_program(effective_ink) {
             Some(p) => p,
@@ -580,7 +584,7 @@ impl WebGL2Renderer {
             gl.uniform1i(Some(loc), 0);
         }
         if let Some(ref loc) = program.u_sprite_rect {
-            gl.uniform4f(Some(loc), 0.0, 0.0, width as f32, height as f32);
+            gl.uniform4f(Some(loc), left as f32, top as f32, width as f32, height as f32);
         }
         if let Some(ref loc) = program.u_tex_rect {
             gl.uniform4f(Some(loc), 0.0, 0.0, 1.0, 1.0);
@@ -869,9 +873,14 @@ impl WebGL2Renderer {
         // into a non-overlapping region) still composites underneath.
         let overlay_active = player.stage_image_dirty && player.stage_image.is_some();
         let mut deferred_dts_3d: Vec<i16> = Vec::new();
+        let soft_edge_channel = Self::soft_edge_channel(player, &sorted_channels);
         for (channel_num, _) in &sorted_channels {
             if overlay_active && self.is_direct_to_stage_3d(player, *channel_num) {
                 deferred_dts_3d.push(*channel_num);
+                continue;
+            }
+            if soft_edge_channel == Some(*channel_num) {
+                self.draw_soft_edge(player, *channel_num);
                 continue;
             }
             self.render_sprite(player, *channel_num);
@@ -1008,6 +1017,37 @@ impl WebGL2Renderer {
         }
     }
 
+    /// The sprite that marks the picture with a soft edge, if the movie has one (only in a stage the page sizes).
+    fn soft_edge_channel(player: &DirPlayer, channels: &[(i16, i32)]) -> Option<i16> {
+        if !crate::player::stage::is_page_sized(player) {
+            return None;
+        }
+        channels.iter().map(|(ch, _)| *ch).find(|ch| {
+            player.movie.score.get_sprite(*ch)
+                .and_then(|s| s.member.as_ref())
+                .and_then(|m| player.movie.cast_manager.find_member_by_ref(m))
+                .map_or(false, |m| m.name == soft_edge::MEMBER)
+        })
+    }
+
+    fn draw_soft_edge(&mut self, player: &DirPlayer, channel_num: i16) {
+        let Some(sprite) = player.movie.score.get_sprite(channel_num) else { return };
+        let picture = get_concrete_sprite_rect(player, sprite);
+        if self.soft_edge.is_none() {
+            match soft_edge::SoftEdge::new(&self.context) {
+                Ok(edge) => self.soft_edge = Some(edge),
+                Err(e) => {
+                    web_sys::console::error_1(&e);
+                    return;
+                }
+            }
+        }
+        if let Some(edge) = &self.soft_edge {
+            edge.draw(self.context.gl(), self.size, &picture, sprite.blend as f64, crate::player::stage::stage_scale(player).0);
+        }
+        self.shader_manager.clear_active();
+    }
+
     /// Copy the current default framebuffer into `prev_frame_texture` (GPU-side,
     /// no CPU stall). Allocates/resizes the texture as needed.
     fn copy_framebuffer_to_prev(&mut self) {
@@ -1105,13 +1145,14 @@ impl WebGL2Renderer {
 
         self.draw_frame(player);
 
-        let (width, height) = self.size;
+        // The movie's own area of a page-sized canvas; what of it lies outside the canvas stays 0.
+        let (left, top, width, height) = crate::player::stage::stage_image_area(player);
         let gl = self.context.gl();
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         gl.bind_framebuffer(WebGl2RenderingContext::READ_FRAMEBUFFER, None);
         let _ = gl.read_pixels_with_opt_u8_array(
-            0,
-            0,
+            left,
+            self.size.1 as i32 - top - height as i32,
             width as i32,
             height as i32,
             WebGl2RenderingContext::RGBA,

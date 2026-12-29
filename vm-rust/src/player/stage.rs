@@ -54,6 +54,54 @@ fn stretch_style(player: &DirPlayer) -> StretchStyle {
     }
 }
 
+/// Where the page wants the movie in a stage larger than it is (`swStretchHAlign`,
+/// `swStretchVAlign`): the share of the free space in front of it. Unset is the
+/// top left corner, as before.
+fn stretch_align(player: &DirPlayer) -> (f64, f64) {
+    let share = |name: &str| {
+        match player
+            .external_params
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("center") => 0.5,
+            Some("right") | Some("bottom") => 1.0,
+            _ => 0.0,
+        }
+    };
+    (share("swStretchHAlign"), share("swStretchVAlign"))
+}
+
+/// The movie, `draw_width` x `draw_height`, placed in a stage of another size.
+/// On whole pixels, and never past the left or top edge: a stage smaller than
+/// the movie shows its top left part.
+fn align_in_stage(
+    draw_width: f64,
+    draw_height: f64,
+    stage_width: u32,
+    stage_height: u32,
+    align: (f64, f64),
+) -> StageLayout {
+    let left = ((stage_width as f64 - draw_width).max(0.0) * align.0).floor();
+    let top = ((stage_height as f64 - draw_height).max(0.0) * align.1).floor();
+    // A movie placed in the page keeps its own coordinates, so its scripts are told its own size too:
+    // they make pictures "as large as the stage", keep things inside it and cut photos out of
+    // `(the stage).image`. `(the stage).pageRect` is how far the page goes.
+    let stage_rect = if align == (0.0, 0.0) {
+        [0.0, 0.0, stage_width as f64, stage_height as f64]
+    } else {
+        [0.0, 0.0, draw_width, draw_height]
+    };
+    StageLayout {
+        canvas_width: stage_width,
+        canvas_height: stage_height,
+        stage_rect,
+        draw_rect: [left, top, left + draw_width, top + draw_height],
+    }
+}
+
 fn compute_stage_layout(
     movie_width: f64,
     movie_height: f64,
@@ -101,7 +149,27 @@ fn compute_stage_layout(
     }
 }
 
+/// `swStretchStyle=stage`: the stage is as large as the page makes it, and the movie is placed in it.
+pub fn is_page_sized(player: &DirPlayer) -> bool {
+    stretch_style(player) == StretchStyle::Stage
+}
+
 pub fn stage_layout(player: &DirPlayer) -> StageLayout {
+    if stretch_style(player) == StretchStyle::Stage {
+        // The page sizes the stage; a drawRect the movie sets only says how big
+        // the movie is drawn in it (Habbo's large client: twice its size).
+        let (width, height) = match player.stage_draw_rect {
+            Some(r) => ((r[2] - r[0]).max(1.0), (r[3] - r[1]).max(1.0)),
+            None => (player.movie.rect.width().max(1) as f64, player.movie.rect.height().max(1) as f64),
+        };
+        return align_in_stage(
+            width,
+            height,
+            player.stage_size.0.max(1),
+            player.stage_size.1.max(1),
+            stretch_align(player),
+        );
+    }
     if let Some(r) = player.stage_draw_rect {
         let width = (r[2] - r[0]).max(1.0) as u32;
         let height = (r[3] - r[1]).max(1.0) as u32;
@@ -173,15 +241,35 @@ pub fn apply_stage_draw_rect(player: &DirPlayer) {
     });
 }
 
+/// The part of the canvas `(the stage).image` stands for, in canvas pixels: all of it, or the movie's
+/// own area when the page places the movie in a larger stage (`stretch_align`).
+pub fn stage_image_area(player: &DirPlayer) -> (i32, i32, u32, u32) {
+    let layout = stage_layout(player);
+    if is_page_sized(player) && stretch_align(player) != (0.0, 0.0) {
+        let [left, top, right, bottom] = layout.draw_rect;
+        return (left as i32, top as i32, (right - left).max(1.0) as u32, (bottom - top).max(1.0) as u32);
+    }
+    (0, 0, layout.canvas_width, layout.canvas_height)
+}
+
+/// `(the stage).pageRect`, DirPlayer's own: the whole canvas in the movie's coordinates. The movie's
+/// rectangle when the page doesn't make the stage larger than that.
+fn page_rect(layout: &StageLayout, scale: (f64, f64)) -> [f64; 4] {
+    let [left, top, _, _] = layout.draw_rect;
+    [
+        (-left / scale.0).round(),
+        (-top / scale.1).round(),
+        ((layout.canvas_width as f64 - left) / scale.0).round(),
+        ((layout.canvas_height as f64 - top) / scale.1).round(),
+    ]
+}
+
 /// Movie-space point to canvas pixels: the mapping `get_concrete_sprite_render_rect`
 /// applies to sprite rects. Renderers that work in canvas pixels must map a
 /// sprite's loc (its rotation and skew pivot) the same way, or a transformed
 /// sprite turns around the wrong point once drawRect scales the movie.
 pub fn movie_to_canvas_point(player: &DirPlayer, x: f64, y: f64) -> (f64, f64) {
     let (sx, sy) = stage_scale(player);
-    if (sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6 {
-        return (x, y);
-    }
     let layout = stage_layout(player);
     (layout.draw_rect[0] + x * sx, layout.draw_rect[1] + y * sy)
 }
@@ -302,6 +390,9 @@ pub fn get_stage_prop(player: &mut DirPlayer, prop: Symbol) -> Result<Datum, Scr
             }
         }
         Some(BuiltInSymbol::Name) => Ok(Datum::String("stage".to_string())),
+        _ if prop.as_str().eq_ignore_ascii_case("pageRect") => {
+            Ok(Datum::Rect(page_rect(&stage_layout(player), stage_scale(player)), 0))
+        }
         _ => return Err(ScriptError::new(format!("Invalid stage property {}", prop))),
     }
 }
@@ -343,6 +434,11 @@ pub fn set_stage_prop(
                     if prop.into_builtin().unwrap() == BuiltInSymbol::DrawRect {
                         player.stage_draw_rect = Some(r);
                     }
+                    if stretch_style(player) == StretchStyle::Stage {
+                        // The stage keeps the page's size (see `stage_layout`).
+                        apply_stage_draw_rect(player);
+                        return Ok(());
+                    }
                     player.stage_size = (w, h);
                     apply_stage_draw_rect(player);
                     crate::js_api::JsApi::dispatch_stage_size_changed(w, h, player.center_stage);
@@ -365,7 +461,7 @@ pub fn set_stage_prop(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_stage_layout, StretchStyle};
+    use super::{align_in_stage, compute_stage_layout, page_rect, StretchStyle};
 
     #[test]
     fn stretch_meet_letterboxes_inside_stage() {
@@ -401,5 +497,27 @@ mod tests {
         assert_eq!(layout.canvas_height, 480);
         assert_eq!(layout.stage_rect, [0.0, 0.0, 640.0, 480.0]);
         assert_eq!(layout.draw_rect, [0.0, 0.0, 640.0, 480.0]);
+    }
+
+    #[test]
+    fn stage_alignment_centers_the_movie_on_whole_pixels() {
+        let layout = align_in_stage(720.0, 540.0, 1281, 721, (0.5, 0.5));
+        assert_eq!((layout.canvas_width, layout.canvas_height), (1281, 721));
+        assert_eq!(layout.stage_rect, [0.0, 0.0, 720.0, 540.0]);
+        assert_eq!(layout.draw_rect, [280.0, 90.0, 1000.0, 630.0]);
+        assert_eq!(page_rect(&layout, (1.0, 1.0)), [-280.0, -90.0, 1001.0, 631.0]);
+    }
+
+    #[test]
+    fn page_rect_is_in_movie_coordinates_also_at_twice_the_size() {
+        let layout = align_in_stage(1440.0, 1080.0, 1920, 1200, (0.5, 0.5));
+        assert_eq!(layout.stage_rect, [0.0, 0.0, 1440.0, 1080.0]);
+        assert_eq!(page_rect(&layout, (2.0, 2.0)), [-120.0, -30.0, 840.0, 570.0]);
+    }
+
+    #[test]
+    fn stage_alignment_defaults_to_the_corner_and_never_cuts_the_left_side() {
+        assert_eq!(align_in_stage(720.0, 540.0, 1280, 720, (0.0, 0.0)).draw_rect, [0.0, 0.0, 720.0, 540.0]);
+        assert_eq!(align_in_stage(720.0, 540.0, 600, 400, (0.5, 0.5)).draw_rect, [0.0, 0.0, 720.0, 540.0]);
     }
 }

@@ -5,6 +5,7 @@
  *   node habbo/dev-server.cjs            # http://127.0.0.1:8090/?sso=<ticket>
  *
  * - GET /                      test page: the CMS client page's <embed> + dirplayer-polyfill.js
+ *                                (?fluid=1: the stage fills the window with the movie in its middle, and client.fluid=1)
  *                                (?large=1: the CMS 2x client, a 1440x1080 embed with dynamicResolution=1)
  * - GET /dirplayer-polyfill.js the local build (npm run build-polyfill)
  * - GET /assets/*              reverse proxy to https://images.habbo-danmark.com/* (same-origin: no CORS,
@@ -45,7 +46,7 @@ const VARS_UPSTREAM = process.env.VARS_UPSTREAM || '';
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
 
-function page(sso, forward, large, depth) {
+function page(sso, forward, large, depth, fluid) {
   const self = `http://127.0.0.1:${PORT}`;
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   // Same params as OdinCMS Views/Client/Index.cshtml. The game/MUS host+port stay what the client is told;
@@ -70,10 +71,11 @@ function page(sso, forward, large, depth) {
     const id = fw[1] === 'public' ? 1000 + parseInt(fw[2], 10) : parseInt(fw[2], 10);
     sw.sw7 = `forward.type=${type};forward.id=${id}`;
   }
+  if (fluid) sw.sw9 = 'client.fluid=1';
   const attrs = Object.entries(sw).map(([k, v]) => `${k}="${esc(v)}"`).join('\n         ');
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>Habbo · DirPlayer dev</title>
-<style>body{margin:0;background:#000;color:#ccc;font:12px Verdana,sans-serif}#bar{padding:6px 10px}</style>
+<style>body{margin:0;background:#000;color:#ccc;font:12px Verdana,sans-serif}#bar{padding:6px 10px}body.fluid{overflow:auto}body.fluid embed{display:block}.fluid #bar{display:none}</style>
 <script src="${esc(POLYFILL_URL)}" data-manual-init></script>
 <script>
   DirPlayer.configureFlash({
@@ -85,9 +87,9 @@ function page(sso, forward, large, depth) {
   });
   window.addEventListener('DOMContentLoaded', () => DirPlayer.init());
 </script></head>
-<body><div id="bar">DirPlayer dev harness · SSO ${sso ? 'set' : '<b>missing (?sso=)</b>'} · assets via ${esc(ASSETS)}</div>
-<embed src="/assets/dcr/latest/habbo.dcr" bgColor="#000000" width="${large ? 1440 : 720}" height="${large ? 1080 : 540}" type="application/x-director"
-         ${attrs}${large ? ' dynamicResolution="1"' : ''}>
+<body${fluid ? ' class="fluid"' : ''}><div id="bar">DirPlayer dev harness · SSO ${sso ? 'set' : '<b>missing (?sso=)</b>'} · assets via ${esc(ASSETS)}</div>
+<embed src="/assets/dcr/latest/habbo.dcr" bgColor="#000000" width="${fluid ? 'max(720px, 100vw)' : large ? 1440 : 720}" height="${fluid ? 'max(540px, 100vh)' : large ? 1080 : 540}" type="application/x-director"
+         ${attrs}${large ? ' dynamicResolution="1"' : ''}${fluid ? ' swStretchStyle="stage" swStretchHAlign="center" swStretchVAlign="center"' : ''}>
 </body></html>`;
 }
 
@@ -164,7 +166,7 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   if (url.pathname === '/') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    return res.end(page(url.searchParams.get('sso') || '', url.searchParams.get('forward'), url.searchParams.get('large') === '1', url.searchParams.get('depth')));
+    return res.end(page(url.searchParams.get('sso') || '', url.searchParams.get('forward'), url.searchParams.get('large') === '1', url.searchParams.get('depth'), url.searchParams.get('fluid') === '1'));
   }
   if (url.pathname === '/dirplayer-polyfill.js') {
     if (!fs.existsSync(POLYFILL)) { res.writeHead(404); return res.end('run npm run build-polyfill'); }

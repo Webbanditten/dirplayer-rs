@@ -1182,10 +1182,12 @@ impl BitmapDatumHandlers {
             }
             Some(BuiltInSymbol::Depth) => Ok(Datum::Int(bitmap.bit_depth as i32)),
             Some(BuiltInSymbol::PaletteRef) => {
-                if let PaletteRef::BuiltIn(palette) = bitmap.palette_ref {
-                    Ok(Datum::Symbol(Symbol::builtin(palette.symbol())))
-                } else {
-                    Ok(Datum::PaletteRef(bitmap.palette_ref.to_owned()))
+                match &bitmap.palette_ref {
+                    PaletteRef::BuiltIn(palette) => Ok(Datum::Symbol(Symbol::builtin(palette.symbol()))),
+                    // The palette member itself, as `member.paletteRef` gives it: Habbo's Star Lounge copies
+                    // `image.paletteRef.media` to a palette of its own when the room opens.
+                    PaletteRef::Member(member_ref) => Ok(Datum::CastMember(member_ref.to_owned())),
+                    PaletteRef::Default => Ok(Datum::PaletteRef(PaletteRef::Default)),
                 }
             }
             Some(BuiltInSymbol::Ilk) => Ok(Datum::Symbol(Symbol::builtin(BuiltInSymbol::Image))),
