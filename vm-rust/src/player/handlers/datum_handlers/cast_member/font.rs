@@ -337,6 +337,29 @@ impl HtmlParser {
     }
 }
 
+/// What to ask the browser for when a movie names a font. Director showed Windows' "MS Sans Serif" for that name and, by its
+/// standard font map, for the Mac's "Geneva"; a browser that knows neither falls back to its serif font (Times).
+pub fn css_font_family(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ms sans serif" | "geneva" => "\"MS Sans Serif\", \"Microsoft Sans Serif\", Tahoma, Geneva, Arial, sans-serif".to_string(),
+        _ => name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod css_font_family_tests {
+    use super::css_font_family;
+
+    #[test]
+    fn the_old_system_fonts_never_become_the_browsers_serif() {
+        for name in ["MS Sans Serif", "ms sans serif", "Geneva"] {
+            assert!(css_font_family(name).ends_with("sans-serif"), "{name}");
+        }
+        assert_eq!(css_font_family("Verdana"), "Verdana");
+        assert_eq!(css_font_family("Volter (Goldfish)"), "Volter (Goldfish)");
+    }
+}
+
 /// Caret + selection state to draw on top of native-rendered text. Byte
 /// offsets index into the concatenation of all `spans[*].text`.
 #[derive(Clone, Debug)]
@@ -529,7 +552,7 @@ impl FontMemberHandlers {
             if s & 0x01 != 0 { parts.push("bold".to_string()); }
         }
         parts.push(format!("{}px", font_size));
-        parts.push(font_name.to_string());
+        parts.push(css_font_family(font_name));
         let font_str = parts.join(" ");
         ctx.set_font(&font_str);
         ctx.set_text_baseline("top");
@@ -767,7 +790,7 @@ impl FontMemberHandlers {
                 font_parts.push("italic".to_string());
             }
             font_parts.push(format!("{}px", size_px as i32));
-            font_parts.push(font_face);
+            font_parts.push(css_font_family(&font_face));
 
             let color = if let Some(c) = style.color {
                 (((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8)
@@ -1142,6 +1165,9 @@ impl FontMemberHandlers {
 
             let line_font_px = if line.max_font_px > 0.0 {
                 line.max_font_px
+            } else if spans.iter().all(|span| span.text.is_empty()) {
+                // An empty input field: its text cursor is as tall as the text will be.
+                spans.first().and_then(|span| span.style.font_size).filter(|px| *px > 0).unwrap_or(12) as f64
             } else {
                 12.0
             };
