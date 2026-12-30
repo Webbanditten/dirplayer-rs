@@ -23,6 +23,10 @@
 //! - in rooms drawn at 32 px, objects that share a tile go by the depth the client gives them in 64 px rooms (at 32 px
 //!   it leaves height out, so a stack's layers tie and the sprite channel, which depends on the rooms visited
 //!   before, decides);
+//! - a canopy (a parasol's: a layer set in front of its furni's own tiles, up in the air and wider than them) is drawn
+//!   over the Habbos and seats it reaches over, though they stand in front of its pole;
+//! - a Habbo on a raised seat is drawn behind the seat's layers that are set to the seat's height or more (the arm of
+//!   xmas11_luxsofa*, the back of gothic_sofa): the client takes up to 6 off every layer, and they lost by that;
 //! - an object's own layers keep their order; floor layers (shadows, carpets: far below their object) stay first.
 //! The sorted sprites take the depth values they had, in the new order, so walls, wall items and the interface keep
 //! their places; sprites the client keeps right next to an object's sprite (matte, shadow, sign) follow it, except
@@ -61,6 +65,11 @@ const EFFECT_INKS: [i32; 4] = [33, 34, 35, 38];
 const EFFECT_BLEND_BELOW: i32 = 40;
 /// Sprites wider or taller than this (pixels) are treated like effects.
 const HUGE_SPRITE: i32 = 400;
+/// A Habbo resting at least this much (depth: 1000 per height unit) above a plain chair is on a raised seat.
+const RAISED_SEAT: i32 = 100;
+/// Set this much further in front than a canopy = on the next tile (1000 a tile; a canopy is set up to 100 past its
+/// last tile, a chair's back up to 50 behind its own).
+const NEXT_TILE: i32 = 850;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -95,6 +104,13 @@ pub struct Spr {
     pub floor: bool,
     /// A light or shadow effect layer (see EFFECT_INKS).
     pub effect: bool,
+    /// The depth its maker set, height included as in `oz`: a furni layer's tile plus its zshift, a Habbo's tile plus
+    /// its resting height. The client draws with a little less or more (a furni's layers -6, -5, -4..., a Habbo +2).
+    pub set: i32,
+    /// How much of a Habbo's `oz` and `set` is its resting height (0 on a plain chair or standing).
+    pub rest: i32,
+    /// A canopy: see `is_canopy`.
+    pub canopy: bool,
 }
 
 impl Obj {
@@ -139,6 +155,11 @@ fn floor_object_in_front(a: &Obj, b: &Obj, a_base: bool, b_base: bool) -> Option
     floor_in_front.then_some(ord)
 }
 
+/// Both standing on the room floor, at the same height.
+fn level(a: &Obj, b: &Obj) -> bool {
+    a.on_floor && b.on_floor && (a.h - b.h).abs() < SAME_LEVEL
+}
+
 /// For each object: whether stacked furni (not on the floor) stands on one of its tiles.
 fn stack_bases(objs: &[Obj]) -> Vec<bool> {
     let mut stacked: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
@@ -152,6 +173,27 @@ fn stack_bases(objs: &[Obj]) -> Vec<bool> {
     objs.iter()
         .map(|o| o.on_floor && (o.x0..=o.x1.min(o.x0 + 16)).any(|x| (o.y0..=o.y1.min(o.y0 + 16)).any(|y| stacked.contains(&(x, y)))))
         .collect()
+}
+
+/// Whether a furni layer is a canopy, reaching over the tiles in front of its furni: its zshift puts it in front of the
+/// furni's own frontmost tile, it hangs in the air (`bottom` = its lowest pixel below the origin tile's middle), and it
+/// is wider than the furni's tiles. Of the hotel's furni only the parasols are (rare_parasol, ads_calip_parasol*,
+/// tiki_parasol, open); a lamp or a gate's arch is as narrow as its tiles, and the end of a bed stands on the floor.
+fn is_canopy(zshift: i32, w: i32, l: i32, width: i32, bottom: i32, tile: i32) -> bool {
+    zshift >= 1000 * (w + l - 1) && bottom <= -tile / 4 && width * 16 > tile * (w + l) * 9
+}
+
+/// The order of a canopy and a sprite of something else on the floor in front of the canopy's furni (Less = the canopy
+/// first): over all that is set to a tile it reaches (a Habbo however high the seat, a chair with its arms), under
+/// what is set to a tile further in front.
+fn canopy_order(canopy: &Spr, other: &Spr) -> Ordering {
+    if other.set - other.rest - canopy.set < NEXT_TILE { Ordering::Greater } else { Ordering::Less }
+}
+
+/// Whether furni layer `f` belongs in front of the Habbo sprite `u` resting on that furni, by the depths they were set
+/// to: on raised seats only (plain ones have cushions set 1 above the Habbo: sofa_polyfon).
+fn in_front_of_sitter(f: &Spr, u: &Spr) -> bool {
+    u.rest >= RAISED_SEAT && f.set >= u.set
 }
 
 fn overlaps(a: &IntRect, b: &IntRect) -> bool {
@@ -192,6 +234,17 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
             add(w[0], w[1], &mut succ, &mut indeg);
         }
     }
+    // Canopies, with whatever their furni draws over them (a knob, its light).
+    let mut canopy = vec![false; n];
+    let mut has_canopy = vec![false; objs.len()];
+    for list in per_obj.values() {
+        let mut above = false;
+        for &i in list {
+            above |= sprs[i].canopy;
+            canopy[i] = above;
+        }
+        has_canopy[sprs[list[0]].obj] = above;
+    }
     // Each object's frontmost layer as the client draws it (effects left out), for objects side by side.
     let mut front: Vec<Option<(i32, usize)>> = vec![None; objs.len()];
     for &i in &rest {
@@ -218,8 +271,17 @@ pub fn order(objs: &[Obj], sprs: &[Spr]) -> Vec<(usize, i64)> {
                 // Sharing tiles: as the client ordered them, with height (`oz`). Sitting depends on it, and so do
                 // stacked builds (builders hide helper furni inside their stacks). In 32 px rooms the client leaves
                 // height out and a stack's layers tie on the sprite channel: there the height decides first.
-                by_stack(i, j)
-            } else if oa.on_floor && ob.on_floor && (oa.h - ob.h).abs() < SAME_LEVEL && !a.effect && !b.effect {
+                match (oa.kind, ob.kind) {
+                    _ if (oa.h - ob.h).abs() >= SAME_LEVEL => by_stack(i, j),
+                    (Kind::Furni, Kind::User) if in_front_of_sitter(a, b) => Ordering::Greater,
+                    (Kind::User, Kind::Furni) if in_front_of_sitter(b, a) => Ordering::Less,
+                    _ => by_stack(i, j),
+                }
+            } else if canopy[i] && !has_canopy[b.obj] && level(oa, ob) && footprint_order(oa, ob) == Some(Ordering::Less) {
+                canopy_order(a, b)
+            } else if canopy[j] && !has_canopy[a.obj] && level(oa, ob) && footprint_order(ob, oa) == Some(Ordering::Less) {
+                canopy_order(b, a).reverse()
+            } else if level(oa, ob) && !a.effect && !b.effect {
                 match (footprint_order(oa, ob), front[a.obj], front[b.obj]) {
                     (Some(o), _, _) => o,
                     (None, Some(fa), Some(fb)) => fa.cmp(&fb),
@@ -520,7 +582,9 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
 
     let mut objs = Vec::new();
     let mut sprs = Vec::new();
-    let mut push_sprite = |player: &DirPlayer, channel: usize, obj: usize, base: Option<f64>, lift: i32, sprs: &mut Vec<Spr>| {
+    let tile = if small { 32 } else { 64 };
+    // `less`: what the client takes off the depth the sprite was set to; `size`: a furni's tiles.
+    let mut push_sprite = |player: &DirPlayer, channel: usize, obj: usize, base: Option<f64>, lift: i32, less: i32, rest: i32, size: (i32, i32), sprs: &mut Vec<Spr>| {
         let Some(sprite) = player.movie.score.get_sprite(channel as i16) else { return };
         if !sprite.visible || sprite.member.is_none() {
             return;
@@ -534,7 +598,14 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
         // they keep the client's order too.
         let huge = rect.right - rect.left > HUGE_SPRITE || rect.bottom - rect.top > HUGE_SPRITE;
         let effect = base.is_some() && (EFFECT_INKS.contains(&sprite.ink) || sprite.blend < EFFECT_BLEND_BELOW || huge);
-        sprs.push(Spr { channel, obj, z: sprite.loc_z, oz: sprite.loc_z.saturating_add(lift), rect, floor, effect });
+        let oz = sprite.loc_z.saturating_add(lift);
+        let set = oz.saturating_add(less);
+        let canopy = !effect
+            && base.is_some_and(|b| {
+                let zshift = (sprite.loc_z.saturating_add(less) as f64 - b).round() as i32;
+                is_canopy(zshift, size.0, size.1, rect.right - rect.left, rect.bottom - sprite.loc_v, tile)
+            });
+        sprs.push(Spr { channel, obj, z: sprite.loc_z, oz, rect, floor, effect, set, rest, canopy });
     };
 
     for furni in instances(player, prop(player, component, "pActiveObjList")) {
@@ -551,9 +622,10 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
         let on_floor = (h - floor_at(x, y)).abs() < SAME_LEVEL;
         objs.push(Obj { kind: Kind::Furni, x0: x, x1: x + w - 1, y0: y, y1: y + l - 1, h, on_floor });
         let lift = if small && !corrected { (h * 1000.0).round() as i32 } else { 0 };
-        for d in list(player, prop(player, furni, "pSprList")) {
+        for (i, d) in list(player, prop(player, furni, "pSprList")).into_iter().enumerate() {
             if let Some(ch) = sprite_ref(Some(d)) {
-                push_sprite(player, ch, index, Some(base), lift, &mut sprs);
+                // Active Object Class: zshift - 5 + the layer's number, - 1.
+                push_sprite(player, ch, index, Some(base), lift, 6 - i as i32, 0, (w, l), &mut sprs);
             }
         }
     }
@@ -571,9 +643,12 @@ fn collect(player: &DirPlayer) -> Option<(Vec<Obj>, Vec<Spr>)> {
         let corrected = matches!(prop(player, user, "pCorrectLocZ"), Some(Datum::Int(1)));
         let resting = num(prop(player, user, "pRestingHeight")).unwrap_or(0.0);
         let lift = if small && !corrected { ((h + resting) * 1000.0).round() as i32 } else { 0 };
-        for name in ["pSprite", "pMatteSpr", "pShadowSpr"] {
+        // Only Habbos (pBaseLocZ is theirs): a pet's resting height counts from elsewhere, and it sits on the floor.
+        let rest = if prop(player, user, "pBaseLocZ").is_some() { (resting * 1000.0).round() as i32 } else { 0 };
+        // Human Class: + 2, its matte 1 above and its shadow 3 below that.
+        for (name, less) in [("pSprite", -2), ("pMatteSpr", -3), ("pShadowSpr", 1)] {
             if let Some(ch) = sprite_ref(prop(player, user, name)) {
-                push_sprite(player, ch, index, None, lift, &mut sprs);
+                push_sprite(player, ch, index, None, lift, less, rest, (1, 1), &mut sprs);
             }
         }
     }
@@ -666,7 +741,7 @@ mod tests {
         Obj { kind: Kind::User, x0: x, x1: x, y0: y, y1: y, h: 0.0, on_floor: true }
     }
     fn spr(channel: usize, obj: usize, z: i32) -> Spr {
-        Spr { channel, obj, z, oz: z, rect: IntRect { left: 0, top: 0, right: 100, bottom: 100 }, floor: false, effect: false }
+        Spr { channel, obj, z, oz: z, rect: IntRect { left: 0, top: 0, right: 100, bottom: 100 }, floor: false, effect: false, set: z, rest: 0, canopy: false }
     }
     /// Channels in draw order.
     fn drawn(objs: &[Obj], sprs: &[Spr]) -> Vec<usize> {
@@ -752,6 +827,89 @@ mod tests {
         let o = drawn(&objs, &sprs);
         assert!(before(&o, 2, 3) && before(&o, 3, 1), "{o:?}");
         assert!(before(&o, 5, 6) && before(&o, 6, 4), "{o:?}");
+    }
+
+    /// A furni layer as the client draws it: number `i` (from 0), set to `zshift` on tile (x, y).
+    fn layer(channel: usize, obj: usize, x: i32, y: i32, i: i32, zshift: i32) -> Spr {
+        Spr { set: z(x, y, zshift), ..spr(channel, obj, z(x, y, zshift - 6 + i)) }
+    }
+    /// A Habbo's sprite on tile (x, y), resting `rest` above a plain chair (64 px rooms: in its depth).
+    fn habbo(channel: usize, obj: usize, x: i32, y: i32, rest: i32) -> Spr {
+        Spr { set: z(x, y, rest), rest, ..spr(channel, obj, z(x, y, rest + 2)) }
+    }
+
+    #[test]
+    fn under_a_parasol() {
+        // rare_parasol at (4,4): pole (zshift 5), canopy in two layers (1004), 1000 and 1001 as drawn. On the tile in
+        // front of it a throne (-50, 30) with a Habbo on it (1002 as drawn): under the canopy, in front of the pole.
+        for rest in [0, 200] {
+            let objs = [furni(4, 4, 1, 1), furni(5, 4, 1, 1), user(5, 4), user(5, 5), user(4, 5)];
+            let mut sprs = vec![
+                layer(1, 0, 4, 4, 0, 5),
+                Spr { canopy: true, ..layer(2, 0, 4, 4, 2, 1004) },
+                Spr { canopy: true, ..layer(3, 0, 4, 4, 3, 1004) },
+                layer(4, 1, 5, 4, 0, -50),
+                layer(5, 1, 5, 4, 1, 30),
+                habbo(6, 2, 5, 4, rest),
+                // One more tile in front: over the canopy.
+                habbo(7, 3, 5, 5, 0),
+                // On the other tile in front, standing.
+                habbo(8, 4, 4, 5, 0),
+            ];
+            let o = drawn(&objs, &sprs);
+            for c in [2, 3] {
+                assert!(before(&o, 6, c) && before(&o, 4, c) && before(&o, 8, c) && before(&o, c, 7), "{o:?}");
+            }
+            assert!(before(&o, 1, 4) && before(&o, 1, 6) && before(&o, 4, 6), "{o:?}");
+            // The throne's arms: under the canopy too, and as the client has them against the Habbo.
+            assert!(before(&o, 5, 2) && before(&o, 6, 5) == (rest == 0), "{o:?}");
+            // Folded: nothing hangs over, the Habbos are in front of it.
+            sprs[1].canopy = false;
+            sprs[2].canopy = false;
+            let o = drawn(&objs, &sprs);
+            assert!(before(&o, 3, 6) && before(&o, 3, 8), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_parasol_draws_over_its_canopy_stays_there() {
+        // tiki_parasol, lit: its light (ink 33, an effect) is over the canopy, and so over the Habbo under it.
+        let objs = [furni(4, 4, 1, 1), user(5, 4)];
+        let sprs = [
+            layer(1, 0, 4, 4, 0, 0),
+            Spr { canopy: true, ..layer(2, 0, 4, 4, 1, 1000) },
+            Spr { effect: true, ..layer(3, 0, 4, 4, 3, 1001) },
+            habbo(4, 1, 5, 4, 0),
+        ];
+        assert_eq!(drawn(&objs, &sprs), [1, 4, 2, 3]);
+    }
+
+    #[test]
+    fn only_a_parasol_is_a_canopy() {
+        // zshift, tiles, width, lowest pixel, 64 or 32 px, as measured in the casts.
+        assert!(is_canopy(1004, 1, 1, 97, -38, 64) && is_canopy(1004, 1, 1, 48, -16, 32), "rare_parasol, open");
+        assert!(is_canopy(1000, 1, 1, 135, -61, 64) && is_canopy(1100, 1, 1, 68, -29, 32), "tiki_parasol");
+        assert!(!is_canopy(1004, 1, 1, 20, -14, 64) && !is_canopy(1004, 1, 1, 9, -6, 32), "rare_parasol, folded");
+        assert!(!is_canopy(4020, 2, 3, 13, 24, 64), "bed_armas_two");
+        assert!(!is_canopy(2000, 2, 1, 72, -67, 64), "greek_gate");
+        assert!(!is_canopy(1100, 1, 1, 64, -86, 64) && !is_canopy(1100, 1, 1, 33, -43, 32), "exe_light");
+        assert!(!is_canopy(1030, 2, 1, 100, -20, 64), "a sofa's front");
+        assert!(!is_canopy(1000, 1, 1, 22, -27, 64), "hc2_barchair");
+    }
+
+    #[test]
+    fn behind_the_arm_of_a_raised_sofa() {
+        // Hytten: xmas11_luxsofa3 (2x1, seats at 1.2), arm (zshift 1200) as drawn 1196, a Habbo on the second seat 1202.
+        let objs = [furni(8, 3, 2, 1), user(9, 3), user(8, 3)];
+        let sofa = [layer(1, 0, 8, 3, 0, 0), layer(2, 0, 8, 3, 1, 1000), layer(3, 0, 8, 3, 2, 1200)];
+        let mut sprs = sofa.to_vec();
+        sprs.push(habbo(4, 1, 9, 3, 200));
+        sprs.push(habbo(5, 2, 8, 3, 200));
+        let o = drawn(&objs, &sprs);
+        assert!(before(&o, 2, 4) && before(&o, 4, 3) && before(&o, 1, 5) && before(&o, 5, 2), "{o:?}");
+        // A plain sofa's cushion set 1 above the Habbo stays under it (sofa_polyfon: 1001 on the second seat).
+        let sprs = [layer(1, 0, 8, 3, 0, 1001), habbo(4, 1, 9, 3, 0)];
+        assert_eq!(drawn(&objs, &sprs), [1, 4]);
     }
 
     #[test]
@@ -1034,7 +1192,7 @@ mod bench {
             let (sx, sy) = ((x - y) * 16 + 400, (x + y) * 8 + 40);
             for k in 0..if user { 3 } else { 4 } {
                 let z = 1000 * (x + y + 1) + rnd(80) - 40 + k;
-                sprs.push(Spr { channel: sprs.len() + 1, obj: i, z, oz: z, rect: IntRect { left: sx - 10, top: sy - 40, right: sx + 30, bottom: sy + 8 }, floor: false, effect: false });
+                sprs.push(Spr { channel: sprs.len() + 1, obj: i, z, oz: z, rect: IntRect { left: sx - 10, top: sy - 40, right: sx + 30, bottom: sy + 8 }, floor: false, effect: false, set: z, rest: 0, canopy: false });
             }
         }
         let t = std::time::Instant::now();

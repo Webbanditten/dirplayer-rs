@@ -128,7 +128,7 @@ change is listed here so a rebase onto upstream can keep or drop it on purpose.
   Skovtur, The Vault), then the 6 small and 6 big guest rooms with the most furni and 7 mazes: stacked builds draw as before. The sprites take their own depth
   values in that order, so walls, wall items and the interface keep their places, and Lingo still reads its own
   `locZ`; drawing and clicking use the new order. `?depth=0` in the harness draws by `locZ` alone. Furni casts are
-  never changed for this. Two more rules (2026-11-30):
+  never changed for this. More rules (2026-11-30 and 2026-12-30):
   - In rooms drawn at 32 px the client leaves height out of every `locZ` (`pCorrectLocZ = 0` in the furni, Habbo and
     pet classes), so the layers of a stack on one tile tie and the sprite channel decides. The Sprite Manager takes
     channels from the front of its free list and puts them back at the end, so after a few rooms that order depends
@@ -138,6 +138,13 @@ change is listed here so a rebase onto upstream can keep or drop it on purpose.
   - Sprites of wall items and passive objects never follow a furni's sprite (the step that keeps a matte or shadow
     next to its object): a wall layer's depth can land within 4 of a furni layer's by chance (Junglen's jungle wall
     puts its backdrop layer 10000 back, next to a fire tower's layer, and the backdrop was drawn over the trees).
+  - A canopy (a layer set in front of its furni's own tiles, in the air and wider than them: of the hotel's furni only
+    the open parasols, `rare_parasol`, `ads_calip_parasol*` and `tiki_parasol`) is drawn over the Habbos and seats on
+    the tiles it reaches, though they stand in front of its pole. The client sets it 1000 in front and takes 3 or 4 off,
+    a Habbo on the next tile gets 1002, so the Habbo was drawn over the canopy.
+  - A Habbo on a raised seat (0.1 or more above a plain chair) is drawn behind the seat's layers that are set to its
+    height or more: the arm of `xmas11_luxsofa1/2/3`, the back of `gothic_sofa`. By the client's numbers the original
+    draws both of these the other way round; this is a deliberate difference.
 - **No sprite tint on 32-bit bitmaps under ink 0/8/9** (WebGL2 `sprite_tints_32bit`, Canvas2D `sprite_tints` in
   `drawing.rs`). Fuse windows pass an element's `#color`/`#bgColor` to `copyPixels` (into the element's 32-bit
   buffer, which tints it) and to the sprite that shows the buffer, so tinting on the sprite too applied it twice
